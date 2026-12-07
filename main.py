@@ -758,6 +758,11 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             if matched is not None:
                 mx1, my1, mx2, my2 = matched
                 fx1, fy1, fx2, fy2 = rx1 + mx1, ry1 + my1, rx1 + mx2, ry1 + my2
+                fw_m = fx2 - fx1
+                fh_m = fy2 - fy1
+                # Neu anh mau chi la phan chu "Nhan de nhan" phia tren, mo rong xuong het o xanh
+                if fh_m < fw_m * 0.35:
+                    fy2 = min(h, fy1 + int(fw_m * 0.50))
                 patch = screen[fy1:fy2, fx1:fx2]
                 if patch.size > 0:
                     b = patch[:, :, 0].astype(np.int16)
