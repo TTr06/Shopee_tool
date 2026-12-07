@@ -11,7 +11,6 @@ import time
 from datetime import datetime, timezone
 import cv2
 import numpy as np
-from rapidocr_onnxruntime import RapidOCR
 from telethon import TelegramClient, events
 from telethon.tl.functions import PingRequest
 
@@ -142,9 +141,9 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         self.auto_hunting_enabled = False
         self.auto_thread = None
 
-        self.ocr = RapidOCR()
         self.tpl_luu = None
         self.tpl_banner = None
+        self.tpl_ready = None
         self.load_templates()
 
         self.init_cmd()
@@ -181,6 +180,19 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         banner_path = os.path.join(TEMPLATES_DIR, "phan_thuong_banner.png")
         if os.path.exists(banner_path):
             self.tpl_banner = cv2.imread(banner_path)
+
+        for ready_name in [
+            "khung_nhan_thuong.png",
+            "nhan_de_nhan.png",
+            "reward_ready.png",
+            "btn_nhan_de_nhan.png",
+            "mau_nhan_thuong.png",
+        ]:
+            ready_path = os.path.join(TEMPLATES_DIR, ready_name)
+            if os.path.exists(ready_path):
+                self.tpl_ready = cv2.imread(ready_path)
+                if self.tpl_ready is not None:
+                    break
 
     def start_async_loop(self):
         self.loop = asyncio.new_event_loop()
@@ -478,161 +490,287 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             str(rx), str(ry), str(ex), str(ey), str(press_duration)
         ])
 
-    def scan_screen_for_coins(self, screen, target_frame=None):
+    def _match_template_multiscale(self, region, tpl, scales, threshold=0.70):
+        if region is None or region.size == 0 or tpl is None:
+            return None
+        best_v = -1.0
+        best_loc = None
+        best_scale = 1.0
+        for s in scales:
+            resz = cv2.resize(tpl, (0, 0), fx=s, fy=s)
+            if resz.shape[0] > region.shape[0] or resz.shape[1] > region.shape[1]:
+                continue
+            res = cv2.matchTemplate(region, resz, cv2.TM_CCOEFF_NORMED)
+            _, max_v, _, max_l = cv2.minMaxLoc(res)
+            if max_v > best_v:
+                best_v = max_v
+                best_loc = max_l
+                best_scale = s
+
+        if best_v >= threshold and best_loc is not None:
+            bw = int(tpl.shape[1] * best_scale)
+            bh = int(tpl.shape[0] * best_scale)
+            return (best_loc[0], best_loc[1], best_loc[0] + bw, best_loc[1] + bh)
+        return None
+
+    def _find_phan_thuong_banner(self, screen):
         if screen is None:
-            return {
-                "has_phan_thuong": False,
-                "has_error_403": False,
-                "watching_tasks": [],
-                "has_ready": False,
-                "luu_coords": None,
-            }
+            return None
 
         h, w = screen.shape[:2]
-        if target_frame is not None:
-            fx1, fy1, fx2, fy2 = target_frame
-            roi_y1 = max(0, fy1 - 15)
-            roi_y2 = min(h, fy2 + 15)
-            roi_x1 = max(0, fx1 - 15)
-            roi_x2 = min(w, fx2 + 15)
-        else:
-            roi_y1 = int(h * 0.08)
-            roi_y2 = int(h * 0.68)
-            roi_x1 = 0
-            roi_x2 = w
-
+        roi_y1 = int(h * 0.05)
+        roi_y2 = int(h * 0.50)
+        roi_x1 = 0
+        roi_x2 = w
         roi = screen[roi_y1:roi_y2, roi_x1:roi_x2]
+        if roi.size == 0:
+            return None
 
-        has_phan_thuong = False
-        has_error_403 = False
-        watching_tasks = []
-        has_ready = False
-        luu_coords = None
+        matched = self._match_template_multiscale(
+            roi, self.tpl_banner, np.linspace(0.55, 2.6, 22), threshold=0.68
+        )
+        if matched is not None:
+            mx1, my1, mx2, my2 = matched
+            return (roi_x1 + mx1, roi_y1 + my1, roi_x1 + mx2, roi_y1 + my2)
 
-        if target_frame is None and self.tpl_banner is not None:
-            scales = np.linspace(0.85, 2.35, 10)
-            for s in scales:
-                resz = cv2.resize(self.tpl_banner, (0, 0), fx=s, fy=s)
-                if resz.shape[0] > roi.shape[0] or resz.shape[1] > roi.shape[1]:
-                    continue
-                res = cv2.matchTemplate(roi, resz, cv2.TM_CCOEFF_NORMED)
-                _, max_v, _, _ = cv2.minMaxLoc(res)
-                if max_v >= 0.70:
-                    has_phan_thuong = True
-                    break
+        # Fallback: tim banner vien vang nen xanh dam
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        yellow_mask = cv2.inRange(hsv, np.array([16, 100, 140]), np.array([38, 255, 255]))
+        yellow_mask = cv2.morphologyEx(yellow_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(yellow_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            cx, cy, cw, ch = cv2.boundingRect(cnt)
+            if int(w * 0.14) <= cw <= int(w * 0.50) and ch > 10:
+                ratio = cw / float(ch)
+                if 2.8 <= ratio <= 7.0:
+                    patch = roi[cy:cy + ch, cx:cx + cw]
+                    b, g, r = cv2.split(patch)
+                    dark_blue = (b.astype(np.int16) - r.astype(np.int16) > 20) & (b > 60)
+                    white_txt = (b > 190) & (g > 190) & (r > 190)
+                    if np.mean(dark_blue) > 0.25 and np.mean(white_txt) > 0.04:
+                        return (roi_x1 + cx, roi_y1 + cy, roi_x1 + cx + cw, roi_y1 + cy + ch)
 
-        ocr_res, _ = self.ocr(roi)
-        ocr_luu_box = None
-        if ocr_res:
-            all_txt = " ".join(item[1].lower() for item in ocr_res)
-            clean_all = all_txt.replace(" ", "")
-            if "403" in clean_all or "forbidden" in clean_all:
-                has_error_403 = True
+        return None
 
-            if "phan" in clean_all and any(k in clean_all for k in ["thu", "sng", "thuong", "thusng", "th"]):
-                has_phan_thuong = True
+    def _find_blue_reward_box(self, screen, banner_box=None):
+        if screen is None:
+            return None
 
-            for item in ocr_res:
-                box, txt, conf = item
-                raw_txt = txt.lower()
-                clean = raw_txt.replace(" ", "")
+        h, w = screen.shape[:2]
+        if banner_box is not None:
+            bx1, by1, bx2, by2 = banner_box
+            ban_w = max(40, bx2 - bx1)
+            ban_h = max(15, by2 - by1)
+            wx1 = max(0, bx1 - int(ban_w * 0.25))
+            wx2 = min(w, bx2 + int(ban_w * 0.25))
+            wy1 = max(0, by2 - 4)
+            wy2 = min(h, by2 + int(ban_h * 8.5))
+        else:
+            ban_w = None
+            wx1 = int(w * 0.45)
+            wx2 = w
+            wy1 = int(h * 0.08)
+            wy2 = int(h * 0.72)
 
-                if "xem" in raw_txt:
-                    m = re.search(r"(\d{1,2})[:\.](\d{2})", txt)
-                    if m:
-                        mins = int(m.group(1))
-                        secs = int(m.group(2))
-                        total_s = mins * 60 + secs
-                        pts = np.array(box)
-                        bx1 = int(np.min(pts[:, 0])) + roi_x1
-                        by1 = int(np.min(pts[:, 1])) + roi_y1
-                        bx2 = int(np.max(pts[:, 0])) + roi_x1
-                        by2 = int(np.max(pts[:, 1])) + roi_y1
-                        lh = max(15, by2 - by1)
-                        lw = max(100, bx2 - bx1)
-                        fy1_calc = max(0, int(by1 - lh * 0.35))
-                        fy2_calc = min(h, int(by1 + lh * 4.6))
-                        fx1_calc = max(0, int(bx1 - lw * 0.08))
-                        fx2_calc = min(w, int(bx2 + lw * 0.08))
-                        watching_tasks.append({
-                            "time_str": m.group(0),
-                            "seconds": total_s,
-                            "is_gt_4m": (total_s >= 240),
-                            "frame_roi": (fx1_calc, fy1_calc, fx2_calc, fy2_calc),
-                        })
+        win = screen[wy1:wy2, wx1:wx2]
+        if win.size == 0:
+            return None
 
-                if "nhan" in clean and any(k in clean for k in ["thuong", "thurong", "thu"]):
-                    if "xem" not in clean:
-                        has_ready = True
+        hsv = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)
+        b = win[:, :, 0].astype(np.int16)
+        r = win[:, :, 2].astype(np.int16)
 
-                if any(k in clean for k in ["luu", "luru", "luuu"]):
-                    ocr_luu_box = box
+        hsv_blue = (
+            (hsv[:, :, 0] >= 95)
+            & (hsv[:, :, 0] <= 125)
+            & (hsv[:, :, 1] >= 65)
+            & (hsv[:, :, 2] >= 85)
+        )
+        blue_mask = (hsv_blue & (b - r > 25)).astype(np.uint8) * 255
+        blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
-            watching_tasks.sort(key=lambda t: t["seconds"], reverse=True)
+        contours, _ = cv2.findContours(blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates = []
+        for cnt in contours:
+            cx, cy, cw, ch = cv2.boundingRect(cnt)
+            if ban_w is not None:
+                valid_w = (ban_w * 0.65 <= cw <= ban_w * 1.45)
+            else:
+                valid_w = (w * 0.14 <= cw <= w * 0.48)
+            valid_h = (cw * 0.30 <= ch <= cw * 0.85)
+            if valid_w and valid_h:
+                candidates.append((wx1 + cx, wy1 + cy, wx1 + cx + cw, wy1 + cy + ch))
 
-        if self.tpl_luu is not None:
-            best_v = -1
-            best_loc = None
-            best_scale = 1.0
+        if not candidates:
+            return None
 
-            scales = np.linspace(0.85, 2.8, 14)
-            for s in scales:
-                resz = cv2.resize(self.tpl_luu, (0, 0), fx=s, fy=s)
-                if resz.shape[0] > roi.shape[0] or resz.shape[1] > roi.shape[1]:
-                    continue
-                res = cv2.matchTemplate(roi, resz, cv2.TM_CCOEFF_NORMED)
-                _, max_v, _, max_l = cv2.minMaxLoc(res)
-                if max_v > best_v:
-                    best_v = max_v
-                    best_loc = max_l
-                    best_scale = s
+        # Chon o xanh o ben duoi cung trong khung phan thuong
+        candidates.sort(key=lambda rect: rect[3], reverse=True)
+        return candidates[0]
 
-            if best_v >= 0.70:
-                bx = best_loc[0] + roi_x1
-                by = best_loc[1] + roi_y1
-                bw = int(self.tpl_luu.shape[1] * best_scale)
-                bh = int(self.tpl_luu.shape[0] * best_scale)
-                cx = bx + bw // 2
-                cy = by + bh // 2
+    def _white_pill_mask(self, img):
+        b = img[:, :, 0].astype(np.int16)
+        g = img[:, :, 1].astype(np.int16)
+        r = img[:, :, 2].astype(np.int16)
+        return (b >= 205) & (g >= 205) & (r >= 195)
 
-                p_y1, p_y2 = max(0, cy - 6), min(h, cy + 6)
-                p_x1, p_x2 = max(0, cx - 12), min(w, cx + 12)
+    def _bright_white_mask(self, img):
+        b = img[:, :, 0].astype(np.int16)
+        g = img[:, :, 1].astype(np.int16)
+        r = img[:, :, 2].astype(np.int16)
+        return (b >= 218) & (g >= 218) & (r >= 215)
+
+    def _compute_xu_pill_coords(self, box_img, fx1, fy1, fw, fh):
+        lower_y1 = int(fh * 0.48)
+        lower = box_img[lower_y1:int(fh * 0.95), :]
+        if lower.size > 0:
+            pill_mask = (self._white_pill_mask(lower).astype(np.uint8)) * 255
+            pill_mask = cv2.morphologyEx(pill_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            contours, _ = cv2.findContours(pill_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_pill = None
+            best_area = 0
+            for cnt in contours:
+                px, py, pw, ph = cv2.boundingRect(cnt)
+                if pw >= fw * 0.50 and ph >= fh * 0.20:
+                    area = pw * ph
+                    if area > best_area:
+                        best_area = area
+                        best_pill = (px, py, pw, ph)
+            if best_pill is not None:
+                px, py, pw, ph = best_pill
+                cx = fx1 + px + pw // 2
+                cy = fy1 + lower_y1 + py + ph // 2
+                return (cx, cy, max(40, int(pw * 0.55)), max(18, int(ph * 0.55)))
+
+        cx = fx1 + fw // 2
+        cy = fy1 + int(fh * 0.71)
+        return (cx, cy, max(40, int(fw * 0.55)), max(18, int(fh * 0.25)))
+
+    def _inspect_blue_box(self, screen, blue_box):
+        fx1, fy1, fx2, fy2 = blue_box
+        box_img = screen[fy1:fy2, fx1:fx2]
+        if box_img.size == 0:
+            return {
+                "is_ready": False,
+                "claim_coords": None,
+            }
+
+        fh, fw = box_img.shape[:2]
+        is_ready = False
+        claim_coords = None
+
+        # 1. Uu tien khop anh mau neu co file template trong templates/
+        if self.tpl_ready is not None:
+            matched_ready = self._match_template_multiscale(
+                box_img, self.tpl_ready, np.linspace(0.55, 2.6, 22), threshold=0.70
+            )
+            if matched_ready is not None:
+                is_ready = True
+                claim_coords = self._compute_xu_pill_coords(box_img, fx1, fy1, fw, fh)
+
+        # 2. Nhan dien truc tiep khung xanh trang thai "Nhan de nhan" + nut trang so xu ben duoi
+        if not is_ready:
+            right_pill = box_img[int(fh * 0.56):int(fh * 0.84), int(fw * 0.76):int(fw * 0.92)]
+            left_pill = box_img[int(fh * 0.56):int(fh * 0.84), int(fw * 0.08):int(fw * 0.20)]
+            right_white_ratio = float(np.mean(self._bright_white_mask(right_pill))) if right_pill.size > 0 else 0.0
+            left_white_ratio = float(np.mean(self._bright_white_mask(left_pill))) if left_pill.size > 0 else 0.0
+
+            top_band = box_img[int(fh * 0.16):int(fh * 0.42), :]
+            center_white_ratio = 0.0
+            edge_white_ratio = 1.0
+            if top_band.size > 0:
+                tb = top_band[:, :, 0].astype(np.int16)
+                tg = top_band[:, :, 1].astype(np.int16)
+                tr = top_band[:, :, 2].astype(np.int16)
+                txt_white = (tb >= 190) & (tg >= 190) & (tr >= 190) & (np.abs(tb - tr) <= 35)
+                center_white_ratio = float(np.mean(txt_white[:, int(fw * 0.22):int(fw * 0.78)]))
+                left_edge = float(np.mean(txt_white[:, int(fw * 0.06):int(fw * 0.14)]))
+                right_edge = float(np.mean(txt_white[:, int(fw * 0.86):int(fw * 0.94)]))
+                edge_white_ratio = max(left_edge, right_edge)
+
+            if (
+                right_white_ratio >= 0.72
+                and left_white_ratio >= 0.65
+                and center_white_ratio >= 0.02
+                and edge_white_ratio <= 0.08
+            ):
+                is_ready = True
+                claim_coords = self._compute_xu_pill_coords(box_img, fx1, fy1, fw, fh)
+
+        # 3. Fallback tuong thich nut Luu cam cu neu xuat hien ben trong o xanh
+        if not is_ready and self.tpl_luu is not None:
+            matched_luu = self._match_template_multiscale(
+                box_img, self.tpl_luu, np.linspace(0.65, 2.6, 16), threshold=0.70
+            )
+            if matched_luu is not None:
+                mx1, my1, mx2, my2 = matched_luu
+                bw = mx2 - mx1
+                bh = my2 - my1
+                cx = fx1 + (mx1 + mx2) // 2
+                cy = fy1 + (my1 + my2) // 2
+                p_y1, p_y2 = max(0, cy - 6), min(screen.shape[0], cy + 6)
+                p_x1, p_x2 = max(0, cx - 12), min(screen.shape[1], cx + 12)
                 patch = screen[p_y1:p_y2, p_x1:p_x2]
                 if patch.size > 0:
                     mean_b, mean_g, mean_r = patch.mean(axis=(0, 1))
                     if mean_r > 160 and mean_r > mean_b + 35:
-                        luu_coords = (cx, cy, bw, bh)
+                        is_ready = True
+                        claim_coords = (cx, cy, bw, bh)
 
-        if luu_coords is None and ocr_luu_box is not None:
-            pts = np.array(ocr_luu_box)
-            bx = int(np.min(pts[:, 0])) + roi_x1
-            by = int(np.min(pts[:, 1])) + roi_y1
-            bw = int(np.max(pts[:, 0]) - np.min(pts[:, 0]))
-            bh = int(np.max(pts[:, 1]) - np.min(pts[:, 1]))
-            cx = bx + bw // 2
-            cy = by + bh // 2
-            p_y1, p_y2 = max(0, cy - 6), min(h, cy + 6)
-            p_x1, p_x2 = max(0, cx - 12), min(w, cx + 12)
-            patch = screen[p_y1:p_y2, p_x1:p_x2]
-            if patch.size > 0:
-                mean_b, mean_g, mean_r = patch.mean(axis=(0, 1))
-                if mean_r > 160 and mean_r > mean_b + 35:
-                    luu_coords = (cx, cy, max(bw, 60), max(bh, 25))
+        return {
+            "is_ready": is_ready,
+            "claim_coords": claim_coords,
+        }
 
-        if luu_coords is None and target_frame is not None and has_ready:
-            fx1, fy1, fx2, fy2 = target_frame
-            btn_x1 = fx1 + int((fx2 - fx1) * 0.52)
-            btn_x2 = fx2
-            btn_y1 = fy1 + int((fy2 - fy1) * 0.45)
-            btn_y2 = fy2
-            cx = (btn_x1 + btn_x2) // 2
-            cy = (btn_y1 + btn_y2) // 2
-            luu_coords = (cx, cy, max(btn_x2 - btn_x1, 60), max(btn_y2 - btn_y1, 25))
+    def scan_screen_for_coins(self, screen, target_frame=None):
+        if screen is None:
+            return {
+                "has_phan_thuong": False,
+                "banner_box": None,
+                "blue_box": None,
+                "has_ready": False,
+                "luu_coords": None,
+            }
+
+        banner_box = self._find_phan_thuong_banner(screen) if target_frame is None else None
+        has_phan_thuong = banner_box is not None
+
+        blue_box = self._find_blue_reward_box(screen, banner_box=banner_box)
+        if blue_box is None and target_frame is not None:
+            blue_box = target_frame
+
+        has_ready = False
+        luu_coords = None
+
+        if blue_box is not None:
+            info = self._inspect_blue_box(screen, blue_box)
+            has_ready = info["is_ready"]
+            luu_coords = info["claim_coords"]
+
+        if not has_ready and self.tpl_ready is not None:
+            h, w = screen.shape[:2]
+            ry1, ry2 = int(h * 0.05), int(h * 0.75)
+            rx1, rx2 = int(w * 0.35), w
+            roi = screen[ry1:ry2, rx1:rx2]
+            matched = self._match_template_multiscale(
+                roi, self.tpl_ready, np.linspace(0.55, 2.6, 22), threshold=0.72
+            )
+            if matched is not None:
+                mx1, my1, mx2, my2 = matched
+                fx1, fy1, fx2, fy2 = rx1 + mx1, ry1 + my1, rx1 + mx2, ry1 + my2
+                patch = screen[fy1:fy2, fx1:fx2]
+                if patch.size > 0:
+                    b = patch[:, :, 0].astype(np.int16)
+                    r = patch[:, :, 2].astype(np.int16)
+                    if np.mean(b - r > 25) > 0.15:
+                        has_ready = True
+                        blue_box = (fx1, fy1, fx2, fy2)
+                        luu_coords = self._compute_xu_pill_coords(patch, fx1, fy1, fx2 - fx1, fy2 - fy1)
 
         return {
             "has_phan_thuong": has_phan_thuong,
-            "has_error_403": has_error_403,
-            "watching_tasks": watching_tasks,
+            "banner_box": banner_box,
+            "blue_box": blue_box,
             "has_ready": has_ready,
             "luu_coords": luu_coords,
         }
@@ -699,6 +837,14 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             time.sleep(3.5)
             self.monitor_and_claim_coins()
 
+    def _scan_target_frame_with_fallback(self, screen, target_frame_roi):
+        scan_data = self.scan_screen_for_coins(screen)
+        if scan_data.get("blue_box") is None and target_frame_roi is not None:
+            fallback_data = self.scan_screen_for_coins(screen, target_frame=target_frame_roi)
+            if fallback_data.get("blue_box") is not None:
+                return fallback_data
+        return scan_data
+
     def monitor_and_claim_coins(self):
         found_banner = False
         last_scan_data = None
@@ -710,11 +856,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             screen = self.capture_screen_cv2()
             if screen is not None:
                 last_scan_data = self.scan_screen_for_coins(screen)
-                if last_scan_data.get("has_error_403"):
-                    self.log("warn", "Phat hien loi 403 Forbidden! Restart Shopee")
-                    found_banner = False
-                    break
-                if last_scan_data.get("has_phan_thuong"):
+                if last_scan_data.get("has_phan_thuong") or last_scan_data.get("has_ready"):
                     found_banner = True
                     break
             time.sleep(2.0)
@@ -727,111 +869,63 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             time.sleep(4.0)
             return
 
-        found_gt_4m_task = False
-        target_task = None
+        target_frame_roi = last_scan_data.get("blue_box") if last_scan_data else None
+        if target_frame_roi is None and not last_scan_data.get("has_ready"):
+            for attempt in range(2):
+                if not self.auto_hunting_enabled:
+                    return
+                time.sleep(2.0)
+                screen = self.capture_screen_cv2()
+                if screen is not None:
+                    last_scan_data = self.scan_screen_for_coins(screen)
+                    target_frame_roi = last_scan_data.get("blue_box")
+                    if target_frame_roi is not None or last_scan_data.get("has_ready"):
+                        break
 
-        for attempt in range(3):
-            if not self.auto_hunting_enabled:
-                return
-
-            tasks = last_scan_data.get("watching_tasks", [])
-            for t in tasks:
-                if t["is_gt_4m"]:
-                    found_gt_4m_task = True
-                    target_task = t
-                    break
-
-            if found_gt_4m_task:
-                break
-
-            time.sleep(2.0)
-            screen = self.capture_screen_cv2()
-            if screen is not None:
-                last_scan_data = self.scan_screen_for_coins(screen)
-
-        if not found_gt_4m_task:
-            self.log("warn", "Khong co xu >4p. Bo qua")
+        if target_frame_roi is None and not (last_scan_data and last_scan_data.get("has_ready")):
+            self.log("warn", "Khong thay khung xanh nhan xu. Bo qua")
             self.force_stop_shopee()
             time.sleep(1.5)
             self.launch_shopee_app()
             time.sleep(3.5)
             return
 
-        cur_time_str = target_task.get("time_str", "")
-        remaining_s = target_task.get("seconds", 0)
-        target_frame_roi = target_task.get("frame_roi")
-
-        self.log("OCR", f"Khoa khung xanh: {cur_time_str} ({remaining_s // 60}p{remaining_s % 60:02d}s)")
+        self.log("Wait", f"Dang cho khung mau nhan thuong: {target_frame_roi}")
         start_wait_time = time.time()
-        max_timeout = remaining_s + 120
+        last_log_time = start_wait_time
+        max_timeout = 390
 
         while self.auto_hunting_enabled:
-            if last_scan_data.get("has_ready") or (last_scan_data.get("luu_coords") is not None):
+            if last_scan_data and last_scan_data.get("has_ready") and (last_scan_data.get("luu_coords") is not None):
                 break
 
-            if remaining_s > 60:
-                mins_left = remaining_s // 60
-                self.log("Wait", f"Khung xanh con: {cur_time_str} (~{mins_left}p) - Doi 1p quet lai")
-
-                for _ in range(60):
-                    if not self.auto_hunting_enabled:
-                        return
-                    time.sleep(1.0)
-
-                screen = self.capture_screen_cv2()
-                if screen is not None:
-                    last_scan_data = self.scan_screen_for_coins(screen, target_frame=target_frame_roi)
-                    if last_scan_data.get("has_ready") or (last_scan_data.get("luu_coords") is not None):
-                        break
-
-                    tasks = last_scan_data.get("watching_tasks", [])
-                    if tasks:
-                        cur_time_str = tasks[0]["time_str"]
-                        remaining_s = tasks[0]["seconds"]
-                        target_frame_roi = tasks[0].get("frame_roi", target_frame_roi)
-                    else:
-                        remaining_s = max(0, remaining_s - 60)
-            else:
-                self.log("Wait", f"Khung xanh con: {cur_time_str} (<= 1p) - Chuan bi nhan xu...")
-                if remaining_s > 10:
-                    pre_sleep = int(remaining_s - 6)
-                    for _ in range(pre_sleep):
-                        if not self.auto_hunting_enabled:
-                            return
-                        time.sleep(1.0)
-
-                while self.auto_hunting_enabled:
-                    screen = self.capture_screen_cv2()
-                    if screen is not None:
-                        last_scan_data = self.scan_screen_for_coins(screen, target_frame=target_frame_roi)
-                        if last_scan_data.get("has_ready") or (last_scan_data.get("luu_coords") is not None):
-                            break
-                    time.sleep(1.5)
-                    if time.time() - start_wait_time > max_timeout:
-                        break
+            now = time.time()
+            if now - start_wait_time > max_timeout:
+                self.log("warn", "Qua thoi gian cho (Timeout)")
                 break
 
-            if time.time() - start_wait_time > max_timeout:
-                self.log("warn", "Qua thoi gian dem nguoc (Timeout)")
-                break
+            if now - last_log_time >= 30.0:
+                self.log("Wait", f"Van dang quet khung mau nhan thuong ({int(now - start_wait_time)}s)...")
+                last_log_time = now
+
+            time.sleep(2.0)
+            if not self.auto_hunting_enabled:
+                return
+
+            screen = self.capture_screen_cv2()
+            if screen is not None:
+                scan_data = self._scan_target_frame_with_fallback(screen, target_frame_roi)
+                last_scan_data = scan_data
+                if scan_data.get("blue_box") is not None:
+                    target_frame_roi = scan_data["blue_box"]
 
         if not self.auto_hunting_enabled:
             return
 
-        luu_coords = last_scan_data.get("luu_coords")
-        if luu_coords is None:
-            for _ in range(5):
-                time.sleep(1.0)
-                screen = self.capture_screen_cv2()
-                if screen is not None:
-                    last_scan_data = self.scan_screen_for_coins(screen, target_frame=target_frame_roi)
-                    if last_scan_data.get("luu_coords") is not None:
-                        luu_coords = last_scan_data.get("luu_coords")
-                        break
-
+        luu_coords = last_scan_data.get("luu_coords") if (last_scan_data and last_scan_data.get("has_ready")) else None
         if luu_coords is not None:
             cx, cy, bw, bh = luu_coords
-            self.log("Reward", f"Phat hien nut Luu trong khung: ({cx}, {cy})")
+            self.log("Reward", f"Thay khung mau nhan thuong, bam vao: ({cx}, {cy})")
             self.human_like_tap(cx, cy, bw, bh)
             time.sleep(3.0)
             self.log("Reward", "Hoan tat nhan xu")
@@ -840,7 +934,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             self.launch_shopee_app()
             time.sleep(3.5)
         else:
-            self.log("warn", "Khong tim thay nut Luu trong khung")
+            self.log("warn", "Khong thay khung mau nhan thuong")
             self.force_stop_shopee()
             time.sleep(1.5)
             self.launch_shopee_app()
