@@ -1401,7 +1401,8 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 self.log("Auto", f"[Live-Tab] Khong co o xanh 5/10p (bo qua {skipped_count}). Luot live tiep theo...")
 
             before_swipe = self.capture_screen_cv2()
-            self.swipe_next_live(screen=before_swipe or screen)
+            swipe_ref = before_swipe if before_swipe is not None else screen
+            self.swipe_next_live(screen=swipe_ref)
             if not self.auto_hunting_enabled:
                 return
 
