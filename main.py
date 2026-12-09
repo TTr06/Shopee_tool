@@ -160,6 +160,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         self.tpl_durations = []
         self.tpl_live_tab_bar = None
         self.tpl_live_bottom_tab = None
+        self.tpl_live_bottom_tabs = []
         self.load_templates()
 
         self.init_cmd()
@@ -251,9 +252,14 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         if os.path.exists(live_bar_path):
             self.tpl_live_tab_bar = cv2.imread(live_bar_path)
 
-        live_bot_path = os.path.join(TEMPLATES_DIR, "live_bottom_tab.png")
-        if os.path.exists(live_bot_path):
-            self.tpl_live_bottom_tab = cv2.imread(live_bot_path)
+        self.tpl_live_bottom_tabs = []
+        for bot_name in ["live_bottom_tab_home.png", "live_bottom_tab.png"]:
+            bot_path = os.path.join(TEMPLATES_DIR, bot_name)
+            if os.path.exists(bot_path):
+                img = cv2.imread(bot_path)
+                if img is not None:
+                    self.tpl_live_bottom_tabs.append(img)
+        self.tpl_live_bottom_tab = self.tpl_live_bottom_tabs[0] if self.tpl_live_bottom_tabs else None
 
     def start_async_loop(self):
         self.loop = asyncio.new_event_loop()
@@ -682,21 +688,33 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         if screen is None or screen.size == 0:
             return None, 0.0
         h, w = screen.shape[:2]
-        fallback = (int(w * 0.583), int(h * 0.966), max(40, int(w * 0.12)), max(24, int(h * 0.045)))
+        fallback = (int(w * 0.583), int(h * 0.922), max(40, int(w * 0.12)), max(24, int(h * 0.045)))
 
-        if self.tpl_live_bottom_tab is not None:
-            ry1 = int(h * 0.90)
+        tpls = getattr(self, "tpl_live_bottom_tabs", None) or (
+            [self.tpl_live_bottom_tab] if self.tpl_live_bottom_tab is not None else []
+        )
+        if tpls:
+            # Quet rong tu 84% den 100% chieu cao de bat dung ca may co thanh dieu huong 3 nut Android lan may cu chi
+            ry1 = int(h * 0.84)
             roi = screen[ry1:h, :]
             base_s = w / LIVE_TAB_REF_WIDTH
             scales = base_s * np.linspace(0.78, 1.22, 15)
-            score, rect = self._match_template_edge_multiscale(
-                roi, self.tpl_live_bottom_tab, scales, threshold=0.45
-            )
-            if rect is not None:
-                mx1, my1, mx2, my2 = rect
+
+            best_score = -1.0
+            best_rect = None
+            for tpl in tpls:
+                score, rect = self._match_template_edge_multiscale(
+                    roi, tpl, scales, threshold=0.42
+                )
+                if rect is not None and score > best_score:
+                    best_score = score
+                    best_rect = rect
+
+            if best_rect is not None:
+                mx1, my1, mx2, my2 = best_rect
                 cx = (mx1 + mx2) // 2
                 cy = ry1 + (my1 + my2) // 2
-                return (cx, cy, max(36, mx2 - mx1), max(22, my2 - my1)), score
+                return (cx, cy, max(36, mx2 - mx1), max(22, my2 - my1)), best_score
 
         return fallback, 0.0
 
@@ -767,8 +785,13 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
 
         # Fallback: kiem tra thanh duoi nen den + icon Live & Video (khi nen video phia tren qua sang/nhieu)
         bot_coords, bot_score = self._find_live_bottom_tab(screen)
-        bot_strip = screen[int(h * 0.94):h, :]
-        is_dark_bottom = bot_strip.size > 0 and float(np.mean(bot_strip)) < 65.0
+        is_dark_bottom = False
+        if bot_coords is not None and bot_score >= 0.50:
+            bcx, bcy, bbw, bbh = bot_coords
+            by1, by2 = max(0, bcy - bbh // 2), min(h, bcy + bbh // 2)
+            bx1, bx2 = max(0, bcx - bbw // 2), min(w, bcx + bbw // 2)
+            bot_patch = screen[by1:by2, bx1:bx2]
+            is_dark_bottom = bot_patch.size > 0 and float(np.mean(bot_patch)) < 65.0
         if is_dark_bottom and bot_score >= 0.55:
             return {
                 "in_feed": True,
@@ -809,9 +832,12 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
 
                 # Thu bam truc tiep tab 'Live & Video' o thanh duoi (neu dang o trang chu Shopee)
                 bot_btn, bot_score = self._find_live_bottom_tab(screen)
-                if bot_btn is not None and bot_score >= 0.45:
+                if bot_btn is not None and bot_score >= 0.42:
                     cx, cy, bw, bh = bot_btn
-                    self.log("Auto", "[Live-Tab] Bam tab 'Live & Video' o thanh dieu huong duoi...")
+                    self.log(
+                        "Auto",
+                        f"[Live-Tab] Bam tab 'Live & Video' tai ({cx}, {cy}) [score={bot_score:.2f}]...",
+                    )
                     self.human_like_tap(cx, cy, bw, bh)
                     if not self._interruptible_sleep(3.2):
                         return False
@@ -822,7 +848,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                             return True
                         if st2["live_btn"]:
                             lx, ly, lbw, lbh = st2["live_btn"]
-                            self.log("Auto", "[Live-Tab] Chuyen sang muc 'Live' o thanh tren...")
+                            self.log("Auto", f"[Live-Tab] Chuyen sang muc 'Live' tai ({lx}, {ly})...")
                             self.human_like_tap(lx, ly, lbw, lbh)
                             if not self._interruptible_sleep(2.8):
                                 return False
@@ -839,13 +865,27 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         if not self._interruptible_sleep(5.0):
             return False
 
-        screen = self.capture_screen_cv2()
-        if screen is None:
-            return False
+        bot_btn = None
+        bot_score = 0.0
+        for wait_try in range(2):
+            screen = self.capture_screen_cv2()
+            if screen is None:
+                return False
+            bot_btn, bot_score = self._find_live_bottom_tab(screen)
+            if bot_btn is not None and bot_score >= 0.42:
+                break
+            if wait_try == 0:
+                # Co the dang hien popup quang cao luc mo app -> thu bam Back va doi them 2s
+                self.run_adb_cmd(["adb", "shell", "input", "keyevent", "4"])
+                if not self._interruptible_sleep(2.0):
+                    return False
 
-        bot_btn, _ = self._find_live_bottom_tab(screen)
         if bot_btn is not None:
             cx, cy, bw, bh = bot_btn
+            self.log(
+                "Auto",
+                f"[Live-Tab] Bam tab 'Live & Video' tai ({cx}, {cy}) [score={bot_score:.2f}]...",
+            )
             self.human_like_tap(cx, cy, bw, bh)
             if not self._interruptible_sleep(3.2):
                 return False
