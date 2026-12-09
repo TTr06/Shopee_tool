@@ -33,6 +33,9 @@ VALID_INITIAL_MINUTES = {5, 10}
 MIN_COINS = 300
 MAX_VIEW_TO_SLOT_RATIO = 2.0
 CYCLE_OVERHEAD_MINUTES = 0.5
+LIVE_TAB_SWIPE_DELAY_MIN = 2.5
+LIVE_TAB_SWIPE_DELAY_MAX = 3.8
+LIVE_TAB_REF_WIDTH = 443.0
 
 COLOR_RESET = "\033[0m"
 COLOR_CYAN = "\033[1;36m"
@@ -147,6 +150,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         self.target_device_id = ""
 
         self.auto_hunting_enabled = False
+        self.auto_mode = None
         self.auto_thread = None
 
         self.tpl_luu = None
@@ -154,6 +158,8 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         self.tpl_ready = None
         self.tpl_initial = None
         self.tpl_durations = []
+        self.tpl_live_tab_bar = None
+        self.tpl_live_bottom_tab = None
         self.load_templates()
 
         self.init_cmd()
@@ -164,8 +170,9 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         self.auto_connect_if_logged_in()
 
     def init_cmd(self):
-        self.add_cmd("start", self.do_start, "start", "Bat auto san xu")
-        self.add_cmd("stop", self.do_stop, "stop", "Tat auto san xu")
+        self.add_cmd("start", self.do_start, "start", "Bat auto san xu (link Telegram)")
+        self.add_cmd("live-tab", self.do_live_tab, "live-tab", "Bat auto luot tab Live vet xu")
+        self.add_cmd("stop", self.do_stop, "stop", "Tat auto san xu / live-tab")
         self.add_cmd("status", self.do_status, "status", "Xem trang thai (ADB, Tele, Auto)")
         self.add_cmd("latest", self.do_latest, "latest", "Xem link/tin Telegram moi nhat")
         self.add_cmd("open", self.do_open, "open <url>", "Mo link qua ADB")
@@ -225,6 +232,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 "khung_nhan_thuong",
                 "reward_ready",
                 "mau_nhan_thuong",
+                "live_",
             )
             for fname in sorted(os.listdir(TEMPLATES_DIR)):
                 low = fname.lower()
@@ -238,6 +246,14 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                         img = cv2.imread(os.path.join(TEMPLATES_DIR, fname))
                         if img is not None:
                             self.tpl_durations.append((int(m.group(1)), img))
+
+        live_bar_path = os.path.join(TEMPLATES_DIR, "live_tab_bar.png")
+        if os.path.exists(live_bar_path):
+            self.tpl_live_tab_bar = cv2.imread(live_bar_path)
+
+        live_bot_path = os.path.join(TEMPLATES_DIR, "live_bottom_tab.png")
+        if os.path.exists(live_bot_path):
+            self.tpl_live_bottom_tab = cv2.imread(live_bot_path)
 
     def start_async_loop(self):
         self.loop = asyncio.new_event_loop()
@@ -609,6 +625,281 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             str(rx), str(ry), str(ex), str(ey), str(press_duration)
         ])
         return rx, ry
+
+    def _interruptible_sleep(self, seconds):
+        end_t = time.time() + max(0.0, float(seconds))
+        while time.time() < end_t:
+            if not self.auto_hunting_enabled:
+                return False
+            time.sleep(min(0.25, max(0.05, end_t - time.time())))
+        return self.auto_hunting_enabled
+
+    def _edge_magnitude(self, img):
+        if img is None or img.size == 0:
+            return None
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        return cv2.magnitude(gx, gy)
+
+    def _match_template_edge_multiscale(self, region, tpl, scales, threshold=0.42):
+        if region is None or region.size == 0 or tpl is None:
+            return -1.0, None
+        region_edge = self._edge_magnitude(region)
+        if region_edge is None:
+            return -1.0, None
+        best_v = -1.0
+        best_loc = None
+        best_scale = 1.0
+        for s in scales:
+            if s <= 0.1:
+                continue
+            resz = cv2.resize(tpl, (0, 0), fx=s, fy=s)
+            th, tw = resz.shape[:2]
+            if th > region.shape[0] or tw > region.shape[1] or th < 8 or tw < 8:
+                continue
+            tpl_edge = self._edge_magnitude(resz)
+            if tpl_edge is None or float(np.std(tpl_edge)) < 2.0:
+                continue
+            res = cv2.matchTemplate(region_edge, tpl_edge, cv2.TM_CCOEFF_NORMED)
+            # Loai tru o phang (std ~ 0) co the gay diem ao ~1.0 trong TM_CCOEFF_NORMED
+            local_mean = cv2.boxFilter(region_edge, cv2.CV_32F, (tw, th), anchor=(0, 0), normalize=True)
+            valid_mean = local_mean[:res.shape[0], :res.shape[1]]
+            res = np.where(valid_mean > 8.0, res, -1.0)
+            _, max_v, _, max_l = cv2.minMaxLoc(res)
+            if max_v > best_v:
+                best_v = max_v
+                best_loc = max_l
+                best_scale = s
+
+        if best_v >= threshold and best_loc is not None:
+            bw = int(tpl.shape[1] * best_scale)
+            bh = int(tpl.shape[0] * best_scale)
+            return best_v, (best_loc[0], best_loc[1], best_loc[0] + bw, best_loc[1] + bh)
+        return best_v, None
+
+    def _find_live_bottom_tab(self, screen):
+        if screen is None or screen.size == 0:
+            return None, 0.0
+        h, w = screen.shape[:2]
+        fallback = (int(w * 0.583), int(h * 0.966), max(40, int(w * 0.12)), max(24, int(h * 0.045)))
+
+        if self.tpl_live_bottom_tab is not None:
+            ry1 = int(h * 0.90)
+            roi = screen[ry1:h, :]
+            base_s = w / LIVE_TAB_REF_WIDTH
+            scales = base_s * np.linspace(0.78, 1.22, 15)
+            score, rect = self._match_template_edge_multiscale(
+                roi, self.tpl_live_bottom_tab, scales, threshold=0.45
+            )
+            if rect is not None:
+                mx1, my1, mx2, my2 = rect
+                cx = (mx1 + mx2) // 2
+                cy = ry1 + (my1 + my2) // 2
+                return (cx, cy, max(36, mx2 - mx1), max(22, my2 - my1)), score
+
+        return fallback, 0.0
+
+    def _detect_live_tab_state(self, screen):
+        if screen is None or screen.size == 0:
+            return {
+                "in_feed": False,
+                "live_selected": False,
+                "live_btn": None,
+                "bar_box": None,
+                "score": -1.0,
+            }
+
+        h, w = screen.shape[:2]
+        fallback_live_btn = (int(w * 0.425), int(h * 0.075), max(40, int(w * 0.10)), max(20, int(h * 0.03)))
+        score = -1.0
+
+        if self.tpl_live_tab_bar is not None:
+            ry1, ry2 = int(h * 0.02), int(h * 0.14)
+            rx1, rx2 = int(w * 0.12), int(w * 0.92)
+            roi = screen[ry1:ry2, rx1:rx2]
+            base_s = w / LIVE_TAB_REF_WIDTH
+            scales = base_s * np.linspace(0.78, 1.22, 15)
+            score, rect = self._match_template_edge_multiscale(
+                roi, self.tpl_live_tab_bar, scales, threshold=0.38
+            )
+            if rect is not None:
+                mx1, my1, mx2, my2 = rect
+                tx1, ty1, tx2, ty2 = rx1 + mx1, ry1 + my1, rx1 + mx2, ry1 + my2
+                bw = max(1, tx2 - tx1)
+                bh = max(1, ty2 - ty1)
+
+                live_btn = (
+                    tx1 + int(bw * 0.315),
+                    ty1 + int(bh * 0.38),
+                    max(36, int(bw * 0.14)),
+                    max(18, int(bh * 0.55)),
+                )
+
+                bar_patch = screen[ty1:ty2, tx1:tx2]
+                live_selected = False
+                if bar_patch.size > 0:
+                    pb = bar_patch[:, :, 0].astype(np.int16)
+                    pg = bar_patch[:, :, 1].astype(np.int16)
+                    pr = bar_patch[:, :, 2].astype(np.int16)
+                    white_mask = (pb >= 205) & (pg >= 205) & (pr >= 205) & (np.abs(pb - pr) <= 28)
+
+                    uy1, uy2 = int(bh * 0.65), min(bh, int(bh * 0.98))
+                    if uy2 > uy1:
+                        u_band = white_mask[uy1:uy2, :]
+                        video_u = float(np.mean(u_band[:, int(bw * 0.03):int(bw * 0.19)]))
+                        live_u = float(np.mean(u_band[:, int(bw * 0.25):int(bw * 0.38)]))
+                        drama_u = float(np.mean(u_band[:, int(bw * 0.46):int(bw * 0.67)]))
+                        choban_u = float(np.mean(u_band[:, int(bw * 0.76):int(bw * 0.96)]))
+                        other_max = max(video_u, drama_u, choban_u)
+                        if live_u >= 0.04 and live_u >= other_max + 0.02:
+                            live_selected = True
+                        elif score >= 0.58 and live_u >= other_max:
+                            live_selected = True
+
+                return {
+                    "in_feed": True,
+                    "live_selected": live_selected,
+                    "live_btn": live_btn,
+                    "bar_box": (tx1, ty1, tx2, ty2),
+                    "score": score,
+                }
+
+        # Fallback: kiem tra thanh duoi nen den + icon Live & Video (khi nen video phia tren qua sang/nhieu)
+        bot_coords, bot_score = self._find_live_bottom_tab(screen)
+        bot_strip = screen[int(h * 0.94):h, :]
+        is_dark_bottom = bot_strip.size > 0 and float(np.mean(bot_strip)) < 65.0
+        if is_dark_bottom and bot_score >= 0.55:
+            return {
+                "in_feed": True,
+                "live_selected": False,
+                "live_btn": fallback_live_btn,
+                "bar_box": None,
+                "score": score,
+            }
+
+        return {
+            "in_feed": False,
+            "live_selected": False,
+            "live_btn": fallback_live_btn if bot_coords else None,
+            "bar_box": None,
+            "score": score,
+        }
+
+    def ensure_in_live_tab(self, force_restart=False):
+        if not self.auto_hunting_enabled:
+            return False
+
+        if not force_restart:
+            screen = self.capture_screen_cv2()
+            if screen is not None:
+                state = self._detect_live_tab_state(screen)
+                if state["in_feed"] and state["live_selected"]:
+                    return True
+
+                if state["in_feed"] and not state["live_selected"] and state["live_btn"]:
+                    cx, cy, bw, bh = state["live_btn"]
+                    self.log("Auto", "[Live-Tab] Dang o feed Live & Video, bam chon tab 'Live'...")
+                    self.human_like_tap(cx, cy, bw, bh)
+                    if not self._interruptible_sleep(2.8):
+                        return False
+                    screen2 = self.capture_screen_cv2()
+                    if screen2 is not None and self._detect_live_tab_state(screen2)["live_selected"]:
+                        return True
+
+                # Thu bam truc tiep tab 'Live & Video' o thanh duoi (neu dang o trang chu Shopee)
+                bot_btn, bot_score = self._find_live_bottom_tab(screen)
+                if bot_btn is not None and bot_score >= 0.45:
+                    cx, cy, bw, bh = bot_btn
+                    self.log("Auto", "[Live-Tab] Bam tab 'Live & Video' o thanh dieu huong duoi...")
+                    self.human_like_tap(cx, cy, bw, bh)
+                    if not self._interruptible_sleep(3.2):
+                        return False
+                    screen2 = self.capture_screen_cv2()
+                    if screen2 is not None:
+                        st2 = self._detect_live_tab_state(screen2)
+                        if st2["in_feed"] and st2["live_selected"]:
+                            return True
+                        if st2["live_btn"]:
+                            lx, ly, lbw, lbh = st2["live_btn"]
+                            self.log("Auto", "[Live-Tab] Chuyen sang muc 'Live' o thanh tren...")
+                            self.human_like_tap(lx, ly, lbw, lbh)
+                            if not self._interruptible_sleep(2.8):
+                                return False
+                            screen3 = self.capture_screen_cv2()
+                            if screen3 is not None and self._detect_live_tab_state(screen3)["live_selected"]:
+                                return True
+
+        # Khoi dong lai Shopee va mo tu dau vao tab Live
+        self.log("Auto", "[Live-Tab] Khoi dong lai Shopee va mo tab Live...")
+        self.force_stop_shopee()
+        if not self._interruptible_sleep(1.5):
+            return False
+        self.launch_shopee_app()
+        if not self._interruptible_sleep(5.0):
+            return False
+
+        screen = self.capture_screen_cv2()
+        if screen is None:
+            return False
+
+        bot_btn, _ = self._find_live_bottom_tab(screen)
+        if bot_btn is not None:
+            cx, cy, bw, bh = bot_btn
+            self.human_like_tap(cx, cy, bw, bh)
+            if not self._interruptible_sleep(3.2):
+                return False
+
+        screen2 = self.capture_screen_cv2()
+        if screen2 is not None:
+            st2 = self._detect_live_tab_state(screen2)
+            if st2["in_feed"] and st2["live_selected"]:
+                return True
+            h, w = screen2.shape[:2]
+            live_btn = st2["live_btn"] or (int(w * 0.425), int(h * 0.075), max(40, int(w * 0.10)), max(20, int(h * 0.03)))
+            lx, ly, lbw, lbh = live_btn
+            self.log("Auto", "[Live-Tab] Bam chon tab 'Live'...")
+            self.human_like_tap(lx, ly, lbw, lbh)
+            if not self._interruptible_sleep(2.8):
+                return False
+            screen3 = self.capture_screen_cv2()
+            if screen3 is not None:
+                st3 = self._detect_live_tab_state(screen3)
+                return bool(st3["in_feed"] or st3["live_selected"])
+
+        return False
+
+    def swipe_next_live(self, screen=None):
+        if screen is None:
+            screen = self.capture_screen_cv2()
+        if screen is not None and screen.size > 0:
+            h, w = screen.shape[:2]
+        else:
+            h, w = 2400, 1080
+
+        x1 = random.randint(int(w * 0.42), int(w * 0.58))
+        y1 = random.randint(int(h * 0.70), int(h * 0.78))
+        x2 = max(int(w * 0.30), min(int(w * 0.70), x1 + random.randint(-35, 35)))
+        y2 = random.randint(int(h * 0.22), int(h * 0.30))
+        duration = random.randint(240, 380)
+
+        self.run_adb_cmd([
+            "adb", "shell", "input", "swipe",
+            str(x1), str(y1), str(x2), str(y2), str(duration)
+        ])
+        wait_s = random.uniform(LIVE_TAB_SWIPE_DELAY_MIN, LIVE_TAB_SWIPE_DELAY_MAX)
+        self._interruptible_sleep(wait_s)
+
+    def _screens_look_similar(self, s1, s2):
+        if s1 is None or s2 is None or s1.shape != s2.shape:
+            return False
+        h, w = s1.shape[:2]
+        c1 = cv2.cvtColor(s1[int(h * 0.20):int(h * 0.75), int(w * 0.15):int(w * 0.85)], cv2.COLOR_BGR2GRAY)
+        c2 = cv2.cvtColor(s2[int(h * 0.20):int(h * 0.75), int(w * 0.15):int(w * 0.85)], cv2.COLOR_BGR2GRAY)
+        r1 = cv2.resize(c1, (64, 64))
+        r2 = cv2.resize(c2, (64, 64))
+        diff = float(np.mean(np.abs(r1.astype(np.float32) - r2.astype(np.float32))))
+        return diff < 6.0
 
     def _match_template_multiscale_with_score(self, region, tpl, scales, threshold=0.70):
         if region is None or region.size == 0 or tpl is None:
@@ -1056,6 +1347,78 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             time.sleep(3.5)
             self.monitor_and_claim_coins()
 
+    def live_tab_worker(self):
+        claimed_count = 0
+        skipped_count = 0
+        off_tab_count = 0
+        stuck_swipe_count = 0
+
+        if not self.ensure_in_live_tab(force_restart=False):
+            if not self.auto_hunting_enabled:
+                return
+            self.log("warn", "[Live-Tab] Chua xac nhan duoc tab Live, van thu quet & luot...")
+
+        while self.auto_hunting_enabled:
+            if not self.check_adb_device():
+                self.log("ADB", "Chua ket noi thiet bi")
+                self._interruptible_sleep(3.0)
+                continue
+
+            screen = self.capture_screen_cv2()
+            if screen is None:
+                self._interruptible_sleep(2.0)
+                continue
+
+            state = self._detect_live_tab_state(screen)
+            if not state["in_feed"] or not state["live_selected"]:
+                off_tab_count += 1
+                self.log(
+                    "warn",
+                    f"[Live-Tab] Khong o tab Live (in_feed={state['in_feed']}, live={state['live_selected']}, lan {off_tab_count}). Dang dua ve tab Live...",
+                )
+                self.ensure_in_live_tab(force_restart=(off_tab_count >= 2))
+                if off_tab_count >= 2:
+                    off_tab_count = 0
+                continue
+
+            off_tab_count = 0
+            result = self.monitor_and_claim_coins(
+                restart_after=False,
+                max_initial_attempts=2,
+                initial_screen=screen,
+            )
+            if not self.auto_hunting_enabled:
+                return
+
+            if result == "claimed":
+                claimed_count += 1
+                self.log("Auto", f"[Live-Tab] Da vet thanh cong ({claimed_count} luot). Luot sang live tiep theo...")
+                self._interruptible_sleep(1.5)
+            elif result == "timeout":
+                self.log("Auto", "[Live-Tab] Het thoi gian cho live nay. Luot sang live tiep theo...")
+            else:
+                skipped_count += 1
+                self.log("Auto", f"[Live-Tab] Khong co o xanh 5/10p (bo qua {skipped_count}). Luot live tiep theo...")
+
+            before_swipe = self.capture_screen_cv2()
+            self.swipe_next_live(screen=before_swipe or screen)
+            if not self.auto_hunting_enabled:
+                return
+
+            after_swipe = self.capture_screen_cv2()
+            if self._screens_look_similar(before_swipe, after_swipe):
+                stuck_swipe_count += 1
+                if stuck_swipe_count == 2:
+                    self.log("warn", "[Live-Tab] Man hinh khong doi sau khi luot, thu bam Back...")
+                    self.run_adb_cmd(["adb", "shell", "input", "keyevent", "4"])
+                    self._interruptible_sleep(1.5)
+                elif stuck_swipe_count >= 3:
+                    self.log("warn", "[Live-Tab] Bi ket feed/popup, khoi dong lai vao tab Live...")
+                    stuck_swipe_count = 0
+                    self.ensure_in_live_tab(force_restart=True)
+            else:
+                stuck_swipe_count = 0
+
     def _scan_target_frame_with_fallback(self, screen, target_frame_roi, check_ready=True):
         scan_data = self.scan_screen_for_coins(screen, check_ready=check_ready)
         if scan_data.get("blue_box") is None and target_frame_roi is not None:
@@ -1066,38 +1429,43 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 return fallback_data
         return scan_data
 
-    def monitor_and_claim_coins(self):
+    def monitor_and_claim_coins(self, restart_after=True, max_initial_attempts=3, initial_screen=None):
         found_banner = False
         last_scan_data = None
 
         # Buoc 1: Nhan dang khung ban dau bang OpenCV (chua quet trang thai nhan thuong)
-        for attempt in range(3):
+        for attempt in range(max_initial_attempts):
             if not self.auto_hunting_enabled:
-                return
+                return "stopped"
 
-            screen = self.capture_screen_cv2()
+            screen = initial_screen if (attempt == 0 and initial_screen is not None) else self.capture_screen_cv2()
             if screen is not None:
                 last_scan_data = self.scan_screen_for_coins(screen, check_ready=False)
                 if last_scan_data.get("has_phan_thuong") or last_scan_data.get("blue_box") is not None:
                     found_banner = True
                     break
-            time.sleep(2.0)
+            if attempt + 1 < max_initial_attempts:
+                if not self._interruptible_sleep(1.5 if not restart_after else 2.0):
+                    return "stopped"
 
         if not found_banner:
-            self.log("warn", "Khong thay 'PHAN THUONG'. Restart Shopee")
-            self.force_stop_shopee()
-            time.sleep(1.5)
-            self.launch_shopee_app()
-            time.sleep(4.0)
-            return
+            if restart_after:
+                self.log("warn", "Khong thay 'PHAN THUONG'. Restart Shopee")
+                self.force_stop_shopee()
+                self._interruptible_sleep(1.5)
+                self.launch_shopee_app()
+                self._interruptible_sleep(4.0)
+            return "skip"
 
         target_frame_roi = last_scan_data.get("blue_box") if last_scan_data else None
         initial_minutes = last_scan_data.get("initial_minutes") if last_scan_data else None
+        retry_count = 2 if restart_after else 1
         if target_frame_roi is None or initial_minutes not in VALID_INITIAL_MINUTES:
-            for attempt in range(2):
+            for attempt in range(retry_count):
                 if not self.auto_hunting_enabled:
-                    return
-                time.sleep(2.0)
+                    return "stopped"
+                if not self._interruptible_sleep(1.5 if not restart_after else 2.0):
+                    return "stopped"
                 screen = self.capture_screen_cv2()
                 if screen is not None:
                     last_scan_data = self.scan_screen_for_coins(screen, check_ready=False)
@@ -1107,16 +1475,17 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                         break
 
         if target_frame_roi is None or initial_minutes not in VALID_INITIAL_MINUTES:
-            banner_dbg = last_scan_data.get("banner_box") if last_scan_data else None
-            self.log(
-                "warn",
-                f"Khong thay o 'Xem 5/10 mins de nhan' (banner={banner_dbg}, blue={target_frame_roi}, mins={initial_minutes}). Bo qua",
-            )
-            self.force_stop_shopee()
-            time.sleep(1.5)
-            self.launch_shopee_app()
-            time.sleep(3.5)
-            return
+            if restart_after:
+                banner_dbg = last_scan_data.get("banner_box") if last_scan_data else None
+                self.log(
+                    "warn",
+                    f"Khong thay o 'Xem 5/10 mins de nhan' (banner={banner_dbg}, blue={target_frame_roi}, mins={initial_minutes}). Bo qua",
+                )
+                self.force_stop_shopee()
+                self._interruptible_sleep(1.5)
+                self.launch_shopee_app()
+                self._interruptible_sleep(3.5)
+            return "skip"
 
         self.log("Info", f"Khung xanh ban dau: Xem {initial_minutes} mins de nhan {target_frame_roi} - Quet lai moi 1p")
         max_wait = initial_minutes * 60 + CLAIM_SCAN_TIMEOUT
@@ -1142,7 +1511,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
 
             for _ in range(sleep_s):
                 if not self.auto_hunting_enabled:
-                    return
+                    return "stopped"
                 time.sleep(1.0)
 
             screen = self.capture_screen_cv2()
@@ -1161,7 +1530,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 self.log("Wait", f"Da cho {mins_done}p - Chua thay khung nhan thuong, doi 1p quet lai...")
 
         if not self.auto_hunting_enabled:
-            return
+            return "stopped"
 
         luu_coords = last_scan_data.get("luu_coords") if (last_scan_data and last_scan_data.get("has_ready")) else None
         if luu_coords is not None:
@@ -1169,26 +1538,27 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             claim_delay = random.uniform(CLAIM_DELAY_MIN, CLAIM_DELAY_MAX)
             self.log("Reward", f"Thay o nhan thuong, cho ngau nhien {claim_delay:.1f}s truoc khi bam...")
 
-            delay_end = time.time() + claim_delay
-            while time.time() < delay_end:
-                if not self.auto_hunting_enabled:
-                    return
-                time.sleep(min(0.25, max(0.05, delay_end - time.time())))
+            if not self._interruptible_sleep(claim_delay):
+                return "stopped"
 
             rx, ry = self.human_like_tap(cx, cy, bw, bh, pre_delay=0.0)
             self.log("Reward", f"Da bam ngau nhien trong khung tai ({rx}, {ry}) [tam=({cx}, {cy})]")
-            time.sleep(3.0)
+            self._interruptible_sleep(3.0)
             self.log("Reward", "Hoan tat nhan xu")
-            self.force_stop_shopee()
-            time.sleep(1.5)
-            self.launch_shopee_app()
-            time.sleep(3.5)
+            if restart_after:
+                self.force_stop_shopee()
+                self._interruptible_sleep(1.5)
+                self.launch_shopee_app()
+                self._interruptible_sleep(3.5)
+            return "claimed"
         else:
             self.log("warn", "Khong thay o nhan thuong sau khi cho du thoi gian")
-            self.force_stop_shopee()
-            time.sleep(1.5)
-            self.launch_shopee_app()
-            time.sleep(3.5)
+            if restart_after:
+                self.force_stop_shopee()
+                self._interruptible_sleep(1.5)
+                self.launch_shopee_app()
+                self._interruptible_sleep(3.5)
+            return "timeout"
 
     def format_age_seconds(self, seconds):
         seconds = max(0, int(seconds))
@@ -1201,7 +1571,8 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
 
     def do_start(self, args):
         if self.auto_hunting_enabled:
-            print(f"{COLOR_YELLOW}[!] Auto da bat{COLOR_RESET}")
+            mode_info = f" ({self.auto_mode})" if self.auto_mode else ""
+            print(f"{COLOR_YELLOW}[!] Auto da bat{mode_info}. Go 'stop' truoc neu muon doi che do.{COLOR_RESET}")
             return
 
         if not self.check_adb_device():
@@ -1209,8 +1580,25 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             return
 
         self.auto_hunting_enabled = True
-        self.log("Auto", "BAT")
+        self.auto_mode = "tele"
+        self.log("Auto", "BAT (che do Telegram)")
         self.auto_thread = threading.Thread(target=self.auto_hunter_worker, daemon=True)
+        self.auto_thread.start()
+
+    def do_live_tab(self, args):
+        if self.auto_hunting_enabled:
+            mode_info = f" ({self.auto_mode})" if self.auto_mode else ""
+            print(f"{COLOR_YELLOW}[!] Auto da bat{mode_info}. Go 'stop' truoc neu muon doi che do.{COLOR_RESET}")
+            return
+
+        if not self.check_adb_device():
+            print(f"{COLOR_RED}[-] ADB chua ket noi{COLOR_RESET}")
+            return
+
+        self.auto_hunting_enabled = True
+        self.auto_mode = "live-tab"
+        self.log("Auto", "BAT (che do live-tab - luot tab Live vet xu)")
+        self.auto_thread = threading.Thread(target=self.live_tab_worker, daemon=True)
         self.auto_thread.start()
 
     def do_stop(self, args):
@@ -1218,8 +1606,11 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             print(f"{COLOR_YELLOW}[!] Auto da tat{COLOR_RESET}")
             return
 
+        prev_mode = self.auto_mode
         self.auto_hunting_enabled = False
-        self.log("Auto", "TAT")
+        self.auto_mode = None
+        mode_info = f" ({prev_mode})" if prev_mode else ""
+        self.log("Auto", f"TAT{mode_info}")
 
     def do_status(self, args):
         self.check_adb_device()
@@ -1235,7 +1626,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 adb_str = f"{self.device_id}{model_info}"
 
         tele_str = f"{self.phone_number} ({self.user_name})" if self.user_authorized else "Chua dang nhap"
-        auto_str = "ON" if self.auto_hunting_enabled else "OFF"
+        auto_str = f"ON ({self.auto_mode or 'tele'})" if self.auto_hunting_enabled else "OFF"
 
         print(f"ADB      : {adb_str}")
         print(f"Telegram : {tele_str}")
@@ -1418,7 +1809,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 adb_str = f"{self.device_id}{model_info}"
 
         tele_str = f"{self.user_name} ({self.phone_number})" if self.user_authorized else "Chua dang nhap"
-        auto_str = "ON" if self.auto_hunting_enabled else "OFF"
+        auto_str = f"ON ({self.auto_mode or 'tele'})" if self.auto_hunting_enabled else "OFF"
 
         print(f"[ADB: {adb_str} | Tele: {tele_str} | Auto: {auto_str}]")
         print("-" * 65)
