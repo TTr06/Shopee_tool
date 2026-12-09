@@ -27,8 +27,12 @@ SESSION_NAME = "user_session"
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
 DEFAULT_MAX_WAIT_SECONDS = 960
 CLAIM_SCAN_TIMEOUT = 90
-CLAIM_DELAY_MIN = 1.5
-CLAIM_DELAY_MAX = 4.5
+CLAIM_DELAY_MIN = 2.0
+CLAIM_DELAY_MAX = 10.0
+VALID_INITIAL_MINUTES = {5, 10}
+MIN_COINS = 300
+MAX_VIEW_TO_SLOT_RATIO = 2.0
+CYCLE_OVERHEAD_MINUTES = 0.5
 
 COLOR_RESET = "\033[0m"
 COLOR_CYAN = "\033[1;36m"
@@ -333,41 +337,110 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 self.latest_messages = self.latest_messages[:25]
                 coins = data.get("coins", 0)
                 slots = data.get("slots", 0)
+                views = data.get("views", 0)
                 url = data.get("url")
-                self.log("Tele", f"Tin: {coins} xu | {slots} slot | {url}")
+                self.log("Tele", f"Tin: {coins} xu | {slots} slot | {views} view | {url}")
+
+    def _parse_scaled_int(self, num_str, has_k=False):
+        if not num_str:
+            return 0
+        s = num_str.strip()
+        try:
+            if has_k:
+                return int(float(s.replace(",", ".")) * 1000)
+            return int(s.replace(".", "").replace(",", ""))
+        except ValueError:
+            return 0
 
     def parse_coin_and_slots(self, text):
+        coins, slots, _, _ = self.parse_message_metrics(text)
+        return coins, slots
+
+    def parse_message_metrics(self, text):
         coins = 0
         slots = 0
+        views = 0
+        duration_mins = None
         if not text:
-            return coins, slots
+            return coins, slots, views, duration_mins
 
-        coin_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:k\s*)?(?:xu|coin)", text, re.IGNORECASE)
+        coin_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(k)?\s*(?:xu|coin)", text, re.IGNORECASE)
         if not coin_m:
-            coin_m = re.search(r"(?:xu|coin)[\s:]*(\d+(?:[.,]\d+)?)", text, re.IGNORECASE)
+            coin_m = re.search(r"(?:xu|coin)[\s:]*(\d+(?:[.,]\d+)?)\s*(k)?", text, re.IGNORECASE)
         if coin_m:
-            val = coin_m.group(1).replace(".", "").replace(",", "")
-            try:
-                coins = int(val)
-                if "k" in coin_m.group(0).lower():
-                    coins *= 1000
-            except ValueError:
-                coins = 0
+            coins = self._parse_scaled_int(coin_m.group(1), bool(coin_m.group(2)))
 
         slot_m = re.search(
-            r"(?:còn|con)?\s*(\d+)(?:/\d+)?\s*(?:lượt|luot|slot|turn|vé|ve|suất|suat)",
+            r"(?:còn|con)?\s*(\d+(?:[.,]\d+)?)\s*(k)?(?:/\d+(?:[.,]\d+)?k?)?\s*(?:lượt(?!\s*xem)|luot(?!\s*xem)|slot|turn|vé|ve|suất|suat)",
             text,
             re.IGNORECASE,
         )
         if not slot_m:
-            slot_m = re.search(r"(?:lượt|luot|slot|còn|con)[\s:]*(\d+)", text, re.IGNORECASE)
+            slot_m = re.search(
+                r"(?:lượt(?!\s*xem)|luot(?!\s*xem)|slot|còn|con)[\s:]*(\d+(?:[.,]\d+)?)\s*(k)?",
+                text,
+                re.IGNORECASE,
+            )
         if slot_m:
-            try:
-                slots = int(slot_m.group(1))
-            except ValueError:
-                slots = 0
+            slots = self._parse_scaled_int(slot_m.group(1), bool(slot_m.group(2)))
 
-        return coins, slots
+        view_m = re.search(
+            r"(\d+(?:[.,]\d+)?)\s*(k)?\s*(?:mắt(?:\s*xem)?|mat(?:\s*xem)?|lượt\s*xem|luot\s*xem|người\s*xem|nguoi\s*xem|views?)",
+            text,
+            re.IGNORECASE,
+        )
+        if not view_m:
+            view_m = re.search(
+                r"(?:mắt(?:\s*xem)?|mat(?:\s*xem)?|lượt\s*xem|luot\s*xem|người\s*xem|nguoi\s*xem|views?|👁️?|👀)\s*[:\-]?\s*(\d+(?:[.,]\d+)?)\s*(k)?",
+                text,
+                re.IGNORECASE,
+            )
+        if view_m:
+            views = self._parse_scaled_int(view_m.group(1), bool(view_m.group(2)))
+
+        dur_m = re.search(r"(\d{1,2})\s*(?:phút|phut|mins?|p\b)", text, re.IGNORECASE)
+        if dur_m:
+            try:
+                d_val = int(dur_m.group(1))
+                if 1 <= d_val <= 30:
+                    duration_mins = d_val
+            except ValueError:
+                duration_mins = None
+
+        return coins, slots, views, duration_mins
+
+    def score_candidate_message(self, msg, now=None):
+        coins = msg.get("coins", 0)
+        slots = msg.get("slots", 0)
+        views = msg.get("views", 0)
+        duration_mins = msg.get("duration_mins")
+
+        if coins < MIN_COINS:
+            return False, 0.0, duration_mins or 5, 0.0
+
+        if views > 0 and slots > 0 and views > slots * MAX_VIEW_TO_SLOT_RATIO:
+            return False, 0.0, duration_mins or 5, 0.0
+
+        est_mins = duration_mins if duration_mins in VALID_INITIAL_MINUTES else (duration_mins or 5)
+        cycle_mins = float(est_mins) + CYCLE_OVERHEAD_MINUTES
+
+        if slots > 0 and views > 0:
+            win_prob = 1.0 if views <= slots else (float(slots) / float(views))
+        elif slots > 0:
+            win_prob = 0.90
+        else:
+            win_prob = 0.85
+
+        fresh_factor = 1.0
+        if now is not None and msg.get("date"):
+            msg_date = msg.get("date")
+            if msg_date.tzinfo is None:
+                msg_date = msg_date.replace(tzinfo=timezone.utc)
+            age = max(0.0, (now - msg_date).total_seconds())
+            fresh_factor = max(0.75, 1.0 - age / 240.0)
+
+        expected_cpm = (float(coins) / cycle_mins) * win_prob * fresh_factor
+        return True, expected_cpm, est_mins, win_prob
 
     def extract_shopee_url(self, text):
         if not text:
@@ -382,7 +455,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
     def process_message_data(self, msg_obj):
         text = msg_obj.message or ""
         date = msg_obj.date
-        coins, slots = self.parse_coin_and_slots(text)
+        coins, slots, views, duration_mins = self.parse_message_metrics(text)
         url = self.extract_shopee_url(text)
 
         if not url and msg_obj.entities:
@@ -397,6 +470,8 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             "date": date,
             "coins": coins,
             "slots": slots,
+            "views": views,
+            "duration_mins": duration_mins,
             "url": url,
         }
 
@@ -716,8 +791,10 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         best_score = -1.0
         scales = np.linspace(0.55, 2.6, 22)
         for mins, tpl in self.tpl_durations:
+            if mins not in VALID_INITIAL_MINUTES:
+                continue
             score, rect = self._match_template_multiscale_with_score(
-                top_half, tpl, scales, threshold=0.70
+                top_half, tpl, scales, threshold=0.72
             )
             if rect is not None and score > best_score:
                 best_score = score
@@ -736,18 +813,15 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             }
 
         fh, fw = box_img.shape[:2]
-        initial_minutes = self._detect_initial_duration_minutes(box_img)
         is_initial = False
         is_ready = False
         claim_coords = None
 
         right_pill = box_img[int(fh * 0.56):int(fh * 0.84), int(fw * 0.76):int(fw * 0.92)]
         left_pill = box_img[int(fh * 0.56):int(fh * 0.84), int(fw * 0.08):int(fw * 0.20)]
-        lower_bar = box_img[int(fh * 0.52):int(fh * 0.90), int(fw * 0.08):int(fw * 0.92)]
 
         right_white_ratio = float(np.mean(self._bright_white_mask(right_pill))) if right_pill.size > 0 else 0.0
         left_white_ratio = float(np.mean(self._bright_white_mask(left_pill))) if left_pill.size > 0 else 0.0
-        lower_bar_ratio = float(np.mean(self._white_pill_mask(lower_bar))) if lower_bar.size > 0 else 0.0
 
         top_band = box_img[int(fh * 0.16):int(fh * 0.42), :]
         center_white_ratio = 0.0
@@ -762,31 +836,24 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             right_edge = float(np.mean(txt_white[:, int(fw * 0.86):int(fw * 0.94)]))
             edge_white_ratio = max(left_edge, right_edge)
 
-        # Nhan dien khung ban dau (chua du thoi gian: thanh duoi chua trang thuan, phia tren co chu trang)
-        if initial_minutes is not None:
-            is_initial = True
-        elif self.tpl_initial is not None:
-            matched_init = self._match_template_multiscale(
-                box_img, self.tpl_initial, np.linspace(0.55, 2.6, 22), threshold=0.72
-            )
-            if matched_init is not None:
+        # Chi nhan dien khung ban dau hop le khi khop "Xem x min de nhan" voi x in {5, 10} va thanh xu chua trang thuan
+        initial_minutes = None
+        if right_white_ratio < 0.65:
+            initial_minutes = self._detect_initial_duration_minutes(box_img)
+            if initial_minutes in VALID_INITIAL_MINUTES:
                 is_initial = True
 
-        if not is_initial and center_white_ratio >= 0.02 and lower_bar_ratio >= 0.25 and right_white_ratio < 0.65:
-            is_initial = True
-
         if check_ready:
-            # 1. Uu tien khop anh mau neu co file template trong templates/ (phai kem mep phai trang thuan)
+            # 1. Khi co anh mau nhan thuong trong templates/, bat buoc khop chinh xac mau + mep phai trang thuan + chu can giua
             if self.tpl_ready is not None:
                 matched_ready = self._match_template_multiscale(
                     box_img, self.tpl_ready, np.linspace(0.55, 2.6, 22), threshold=0.78
                 )
-                if matched_ready is not None and right_white_ratio >= 0.65:
+                if matched_ready is not None and right_white_ratio >= 0.65 and edge_white_ratio <= 0.08:
                     is_ready = True
                     claim_coords = self._compute_xu_pill_coords(box_img, fx1, fy1, fw, fh)
-
-            # 2. Nhan dien truc tiep khung xanh trang thai "Nhan de nhan" + nut trang thuan ben duoi
-            if not is_ready:
+            else:
+                # 2. Chi dung heuristic mau sac khi chua co file mau tpl_ready
                 if (
                     right_white_ratio >= 0.72
                     and left_white_ratio >= 0.65
@@ -842,7 +909,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         if blue_box is None and target_frame is not None:
             blue_box = target_frame
 
-        if blue_box is None and (self.tpl_durations or self.tpl_initial is not None):
+        if blue_box is None and self.tpl_durations:
             h, w = screen.shape[:2]
             ry1, ry2 = int(h * 0.05), int(h * 0.78)
             rx1, rx2 = int(w * 0.35), w
@@ -850,15 +917,13 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             best_score = -1.0
             best_rect = None
             scales = np.linspace(0.55, 2.6, 22)
-            for _, tpl in self.tpl_durations:
-                sc, rect = self._match_template_multiscale_with_score(roi, tpl, scales, threshold=0.70)
+            for mins, tpl in self.tpl_durations:
+                if mins not in VALID_INITIAL_MINUTES:
+                    continue
+                sc, rect = self._match_template_multiscale_with_score(roi, tpl, scales, threshold=0.72)
                 if rect is not None and sc > best_score:
                     best_score = sc
                     best_rect = rect
-            if best_rect is None and self.tpl_initial is not None:
-                _, best_rect = self._match_template_multiscale_with_score(
-                    roi, self.tpl_initial, scales, threshold=0.70
-                )
             if best_rect is not None:
                 mx1, my1, mx2, my2 = best_rect
                 fx1, fy1, fx2, fy2 = rx1 + mx1, ry1 + my1, rx1 + mx2, ry1 + my2
@@ -959,22 +1024,28 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 if -10 <= age <= 70:
                     url = msg.get("url")
                     if url and url not in self.opened_urls:
-                        candidates.append(msg)
+                        eligible, cpm, est_mins, win_prob = self.score_candidate_message(msg, now=now)
+                        if eligible:
+                            candidates.append((cpm, est_mins, win_prob, msg))
 
             if not candidates:
                 time.sleep(1.5)
                 continue
 
             candidates.sort(
-                key=lambda m: (m.get("coins", 0), m.get("slots", 0), m.get("date")),
+                key=lambda item: (item[0], item[3].get("coins", 0), item[3].get("slots", 0), item[3].get("date")),
                 reverse=True,
             )
-            target = candidates[0]
+            best_cpm, est_mins, win_prob, target = candidates[0]
             url = target["url"]
             coins = target.get("coins", 0)
             slots = target.get("slots", 0)
+            views = target.get("views", 0)
 
-            self.log("Auto", f"Mo link: [{coins} xu | {slots} slot] -> {url}")
+            self.log(
+                "Auto",
+                f"Mo link: [{coins} xu | {slots} slot | {views} view | ~{est_mins}p | ~{best_cpm:.1f} xu/p] -> {url}",
+            )
             self.opened_urls.add(url)
 
             if not self.open_url_via_adb(url):
@@ -1021,8 +1092,8 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             return
 
         target_frame_roi = last_scan_data.get("blue_box") if last_scan_data else None
-        is_initial = last_scan_data.get("is_initial", False) if last_scan_data else False
-        if target_frame_roi is None or not is_initial:
+        initial_minutes = last_scan_data.get("initial_minutes") if last_scan_data else None
+        if target_frame_roi is None or initial_minutes not in VALID_INITIAL_MINUTES:
             for attempt in range(2):
                 if not self.auto_hunting_enabled:
                     return
@@ -1031,26 +1102,24 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 if screen is not None:
                     last_scan_data = self.scan_screen_for_coins(screen, check_ready=False)
                     target_frame_roi = last_scan_data.get("blue_box")
-                    is_initial = last_scan_data.get("is_initial", False)
-                    if target_frame_roi is not None and is_initial:
+                    initial_minutes = last_scan_data.get("initial_minutes")
+                    if target_frame_roi is not None and initial_minutes in VALID_INITIAL_MINUTES:
                         break
 
-        if target_frame_roi is None:
+        if target_frame_roi is None or initial_minutes not in VALID_INITIAL_MINUTES:
             banner_dbg = last_scan_data.get("banner_box") if last_scan_data else None
-            self.log("warn", f"Khong thay khung xanh ban dau (banner={banner_dbg}). Bo qua")
+            self.log(
+                "warn",
+                f"Khong thay o 'Xem 5/10 mins de nhan' (banner={banner_dbg}, blue={target_frame_roi}, mins={initial_minutes}). Bo qua",
+            )
             self.force_stop_shopee()
             time.sleep(1.5)
             self.launch_shopee_app()
             time.sleep(3.5)
             return
 
-        initial_minutes = last_scan_data.get("initial_minutes") if last_scan_data else None
-        if initial_minutes is not None:
-            self.log("Info", f"Khung xanh ban dau: {initial_minutes} phut {target_frame_roi} - Quet lai moi 1p")
-            max_wait = initial_minutes * 60 + CLAIM_SCAN_TIMEOUT
-        else:
-            self.log("Info", f"Khung xanh ban dau {target_frame_roi} - Quet lai moi 1p")
-            max_wait = DEFAULT_MAX_WAIT_SECONDS
+        self.log("Info", f"Khung xanh ban dau: Xem {initial_minutes} mins de nhan {target_frame_roi} - Quet lai moi 1p")
+        max_wait = initial_minutes * 60 + CLAIM_SCAN_TIMEOUT
 
         # Buoc 2: Moi 1 phut quet lai 1 lan xem da co khung nhan thuong chua
         start_wait_time = time.time()
@@ -1187,9 +1256,11 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             age = self.format_age_seconds((now - d).total_seconds()) if d else "N/A"
             coins = msg.get("coins", 0)
             slots = msg.get("slots", 0)
+            views = msg.get("views", 0)
+            eligible, cpm, est_mins, _ = self.score_candidate_message(msg, now=now)
             url = msg.get("url")
-            opened = "[X]" if url in self.opened_urls else "[ ]"
-            print(f"[{idx+1}] {coins} xu | {slots} slot | {age} | {opened} {url}")
+            opened = "[X]" if url in self.opened_urls else ("[+]" if eligible else "[-]")
+            print(f"[{idx+1}] {coins} xu | {slots} slot | {views} view | ~{cpm:.1f} xu/p | {age} | {opened} {url}")
 
     def do_open(self, args):
         if not args:
