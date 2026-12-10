@@ -182,6 +182,7 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
         self.add_cmd("logout", self.do_logout, "logout", "Dang xuat Telegram")
         self.add_cmd("device", self.do_device, "device [1|id]", "Xem/chon thiet bi ADB")
         self.add_cmd("devices", self.do_device, "devices", "Xem/chon thiet bi ADB")
+        self.add_cmd("touch", self.do_touch, "touch [on|off]", "Bat/tat hien con tro cham ADB")
         self.add_cmd("clear", self.do_clear, "clear", "Xoa man hinh")
         self.add_cmd("cls", self.do_clear, "cls", "Xoa man hinh")
         self.add_cmd("help", self.do_help, "help", "Danh sach lenh")
@@ -570,6 +571,12 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
 
     def force_stop_shopee(self):
         self.run_adb_cmd(["adb", "shell", "am", "force-stop", "com.shopee.vn"])
+
+    def set_show_touches(self, enabled=True):
+        val = "1" if enabled else "0"
+        self.run_adb_cmd(["adb", "shell", "settings", "put", "system", "show_touches", val])
+        cur = self.run_adb_cmd(["adb", "shell", "settings", "get", "system", "show_touches"])
+        return cur == val
 
     def launch_shopee_app(self):
         self.run_adb_cmd([
@@ -1103,15 +1110,32 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
 
         return best_v, digit_v, None
 
+    def _get_first_quadrant_bounds(self, screen_shape):
+        """Goc phan tu thu nhat: nua tren goc phai man hinh (x >= W/2, y <= H/2)."""
+        h, w = screen_shape[:2]
+        return (w // 2, 0, w, h // 2)
+
+    def _clamp_rect_to_bounds(self, rect, bounds):
+        if rect is None or bounds is None:
+            return None
+        x1 = max(bounds[0], int(rect[0]))
+        y1 = max(bounds[1], int(rect[1]))
+        x2 = min(bounds[2], int(rect[2]))
+        y2 = min(bounds[3], int(rect[3]))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return (x1, y1, x2, y2)
+
     def _find_phan_thuong_banner(self, screen):
         if screen is None:
             return None
 
         h, w = screen.shape[:2]
-        roi_y1 = int(h * 0.05)
-        roi_y2 = int(h * 0.50)
-        roi_x1 = 0
-        roi_x2 = w
+        qx1, qy1, qx2, qy2 = self._get_first_quadrant_bounds(screen.shape)
+        roi_y1 = max(qy1, int(h * 0.04))
+        roi_y2 = qy2
+        roi_x1 = qx1
+        roi_x2 = qx2
         roi = screen[roi_y1:roi_y2, roi_x1:roi_x2]
         if roi.size == 0:
             return None
@@ -1176,20 +1200,24 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             return []
 
         h, w = screen.shape[:2]
+        qx1, qy1, qx2, qy2 = self._get_first_quadrant_bounds(screen.shape)
         if banner_box is not None:
             bx1, by1, bx2, by2 = banner_box
             ban_w = max(40, bx2 - bx1)
             ban_h = max(15, by2 - by1)
-            wx1 = max(0, bx1 - int(ban_w * 0.45))
-            wx2 = min(w, bx2 + int(ban_w * 0.45))
-            wy1 = max(0, by2 - 6)
-            wy2 = min(h, by2 + int(ban_h * 9.5))
+            wx1 = max(qx1, bx1 - int(ban_w * 0.45))
+            wx2 = min(qx2, bx2 + int(ban_w * 0.45))
+            wy1 = max(qy1, by2 - 6)
+            wy2 = min(qy2, by2 + int(ban_h * 9.5))
         else:
             ban_w = None
-            wx1 = 0
-            wx2 = w
-            wy1 = int(h * 0.06)
-            wy2 = int(h * 0.80)
+            wx1 = qx1
+            wx2 = qx2
+            wy1 = qy1
+            wy2 = qy2
+
+        if wx2 <= wx1 or wy2 <= wy1:
+            return []
 
         win = screen[wy1:wy2, wx1:wx2]
         if win.size == 0:
@@ -1544,11 +1572,54 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             )
         return None
 
+    def _verify_initial_coin_pill(self, screen, abs_txt):
+        """Xac thuc khung xanh ban dau: nen xanh o dong 'Xem x mins de nhan' va thanh so xu ngay ben duoi."""
+        if screen is None or abs_txt is None:
+            return False
+        h, w = screen.shape[:2]
+        rx1, ry1, rx2, ry2 = abs_txt
+        rw = max(12, rx2 - rx1)
+        rh = max(6, ry2 - ry1)
+        text_cx = (rx1 + rx2) // 2
+
+        hx1 = max(0, rx1 - int(round(rw * 0.10)))
+        hx2 = min(w, rx2 + int(round(rw * 0.10)))
+        hy1 = max(0, ry1 - int(round(rh * 0.30)))
+        hy2 = min(h, ry2 + int(round(rh * 0.25)))
+        hdr = screen[hy1:hy2, hx1:hx2]
+        if not self._is_plausible_blue_box_patch(hdr, strict=False):
+            return False
+
+        sy1 = max(0, min(h, ry2 + int(round(rh * 0.05))))
+        sy2 = min(h, ry2 + int(round(rh * 2.40)))
+        sx1 = max(0, text_cx - int(round(rw * 0.56)))
+        sx2 = min(w, text_cx + int(round(rw * 0.56)))
+        zone = screen[sy1:sy2, sx1:sx2]
+        if zone.size == 0:
+            return False
+
+        b = zone[:, :, 0].astype(np.int16)
+        g = zone[:, :, 1].astype(np.int16)
+        r = zone[:, :, 2].astype(np.int16)
+        light_pill = (b >= 175) & (g >= 175) & (r >= 165)
+        light_ratio = float(np.mean(light_pill))
+
+        hsv = cv2.cvtColor(zone, cv2.COLOR_BGR2HSV)
+        gold_coin = (
+            (hsv[:, :, 0] >= 14)
+            & (hsv[:, :, 0] <= 38)
+            & (hsv[:, :, 1] >= 100)
+            & (hsv[:, :, 2] >= 150)
+        )
+        gold_ratio = float(np.mean(gold_coin))
+        return (light_ratio >= 0.22 and gold_ratio >= 0.006) or (light_ratio >= 0.35)
+
     def _inspect_blue_box(self, screen, blue_box, check_ready=True, allow_legacy_luu=False):
         h, w = screen.shape[:2]
+        qx1, qy1, qx2, qy2 = self._get_first_quadrant_bounds(screen.shape)
         fx1, fy1, fx2, fy2 = blue_box
-        fx1, fy1 = max(0, fx1), max(0, fy1)
-        fx2, fy2 = min(w, fx2), min(h, fy2)
+        fx1, fy1 = max(qx1, fx1), max(qy1, fy1)
+        fx2, fy2 = min(qx2, fx2), min(qy2, fy2)
         box_img = screen[fy1:fy2, fx1:fx2]
         if box_img.size == 0:
             return {
@@ -1570,27 +1641,27 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             self._measure_ready_box_signals(box_img)
         )
 
-        # Nhan dien khung ban dau truc tiep tu chu "Xem 5/10 mins de nhan" (khong chan boi nen trang phia sau thanh xu)
+        # Nhan dien khung ban dau truc tiep tu chu "Xem 5/10 mins de nhan" + thanh so xu ben duoi trong goc phan tu 1
         pad_x = max(8, int(fw * 0.14))
         pad_top = max(6, int(fh * 0.18))
-        tx1 = max(0, fx1 - pad_x)
-        tx2 = min(w, fx2 + pad_x)
-        ty1 = max(0, fy1 - pad_top)
-        ty2 = min(h, fy1 + max(18, int(fh * 0.65)))
+        tx1 = max(qx1, fx1 - pad_x)
+        tx2 = min(qx2, fx2 + pad_x)
+        ty1 = max(qy1, fy1 - pad_top)
+        ty2 = min(qy2, fy1 + max(18, int(fh * 0.65)))
         top_roi = screen[ty1:ty2, tx1:tx2]
 
         initial_minutes, initial_score, rel_txt_rect = self._detect_initial_duration_in_roi(
             top_roi, w, threshold=0.64, digit_threshold=0.76
         )
-        if initial_minutes in VALID_INITIAL_MINUTES:
-            is_initial = True
-            if rel_txt_rect is not None:
-                abs_txt = (
-                    tx1 + rel_txt_rect[0],
-                    ty1 + rel_txt_rect[1],
-                    tx1 + rel_txt_rect[2],
-                    ty1 + rel_txt_rect[3],
-                )
+        if initial_minutes in VALID_INITIAL_MINUTES and rel_txt_rect is not None:
+            abs_txt = (
+                tx1 + rel_txt_rect[0],
+                ty1 + rel_txt_rect[1],
+                tx1 + rel_txt_rect[2],
+                ty1 + rel_txt_rect[3],
+            )
+            if self._verify_initial_coin_pill(screen, abs_txt):
+                is_initial = True
                 refined_box = self._expand_text_rect_to_blue_box(abs_txt, screen.shape)
 
         if check_ready and not is_initial:
@@ -1673,6 +1744,9 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             }
 
         h, w = screen.shape[:2]
+        q_bounds = self._get_first_quadrant_bounds(screen.shape)
+        qx1, qy1, qx2, qy2 = q_bounds
+        target_frame = self._clamp_rect_to_bounds(target_frame, q_bounds) if target_frame is not None else None
         banner_box = self._find_phan_thuong_banner(screen) if target_frame is None else None
         has_phan_thuong = banner_box is not None
 
@@ -1726,21 +1800,25 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             initial_score, blue_box, initial_minutes = best_init_pick
             is_initial = True
 
-        # Fallback quet truc tiep "Xem 5/10 mins de nhan" bang TopHat (ke ca khi contour xanh bi lan/nham vat khac)
+        # Fallback quet truc tiep "Xem 5/10 mins de nhan" bang TopHat trong goc phan tu thu nhat (nua tren goc phai)
         if not has_ready and not is_initial and self.tpl_durations:
             search_regions = []
             if banner_box is not None:
                 bx1, by1, bx2, by2 = banner_box
                 ban_w = max(40, bx2 - bx1)
                 ban_h = max(15, by2 - by1)
-                search_regions.append((
-                    max(0, bx1 - int(ban_w * 0.55)),
-                    max(0, by2 - 8),
-                    min(w, bx2 + int(ban_w * 0.55)),
-                    min(h, by2 + int(ban_h * 9.5)),
-                    True,
-                ))
-            search_regions.append((0, int(h * 0.05), w, int(h * 0.80), False))
+                b_reg = self._clamp_rect_to_bounds(
+                    (
+                        bx1 - int(ban_w * 0.55),
+                        by2 - 8,
+                        bx2 + int(ban_w * 0.55),
+                        by2 + int(ban_h * 9.5),
+                    ),
+                    q_bounds,
+                )
+                if b_reg is not None:
+                    search_regions.append((*b_reg, True))
+            search_regions.append((qx1, qy1, qx2, qy2, False))
 
             for rx1, ry1, rx2, ry2, under_banner in search_regions:
                 roi = screen[ry1:ry2, rx1:rx2]
@@ -1760,11 +1838,8 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                         rx1 + rel_rect[2],
                         ry1 + rel_rect[3],
                     )
-                    est_box = self._expand_text_rect_to_blue_box(abs_txt, screen.shape)
-                    patch = screen[est_box[1]:est_box[3], est_box[0]:est_box[2]]
-                    blue_ok = self._is_plausible_blue_box_patch(patch, strict=False)
-                    if blue_ok or (under_banner and sc >= 0.72):
-                        blue_box = est_box
+                    if self._verify_initial_coin_pill(screen, abs_txt):
+                        blue_box = self._expand_text_rect_to_blue_box(abs_txt, screen.shape)
                         initial_minutes = mins
                         is_initial = True
                         break
@@ -1775,23 +1850,33 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
                 tfx1, tfy1, tfx2, tfy2 = target_frame
                 tfw = max(40, tfx2 - tfx1)
                 tfh = max(20, tfy2 - tfy1)
-                ready_regions.append((
-                    max(0, tfx1 - int(tfw * 0.50)),
-                    max(0, tfy1 - int(tfh * 2.5)),
-                    min(w, tfx2 + int(tfw * 0.50)),
-                    min(h, tfy2 + int(tfh * 2.5)),
-                ))
+                t_reg = self._clamp_rect_to_bounds(
+                    (
+                        tfx1 - int(tfw * 0.50),
+                        tfy1 - int(tfh * 2.5),
+                        tfx2 + int(tfw * 0.50),
+                        tfy2 + int(tfh * 2.5),
+                    ),
+                    q_bounds,
+                )
+                if t_reg is not None:
+                    ready_regions.append(t_reg)
             if banner_box is not None:
                 bx1, by1, bx2, by2 = banner_box
                 ban_w = max(40, bx2 - bx1)
                 ban_h = max(15, by2 - by1)
-                ready_regions.append((
-                    max(0, bx1 - int(ban_w * 0.55)),
-                    max(0, by2 - 8),
-                    min(w, bx2 + int(ban_w * 0.55)),
-                    min(h, by2 + int(ban_h * 9.5)),
-                ))
-            ready_regions.append((0, int(h * 0.05), w, int(h * 0.78)))
+                b_reg = self._clamp_rect_to_bounds(
+                    (
+                        bx1 - int(ban_w * 0.55),
+                        by2 - 8,
+                        bx2 + int(ban_w * 0.55),
+                        by2 + int(ban_h * 9.5),
+                    ),
+                    q_bounds,
+                )
+                if b_reg is not None:
+                    ready_regions.append(b_reg)
+            ready_regions.append((qx1, qy1, qx2, qy2))
 
             for rx1, ry1, rx2, ry2 in ready_regions:
                 roi = screen[ry1:ry2, rx1:rx2]
@@ -2348,6 +2433,20 @@ class ShopeeCoinHunterCLI(CmdLineInterface):
             self.log("ADB", f"Chon thiet bi: {self.device_id} ({self.device_model})")
         else:
             print(f"{COLOR_RED}[!] Khong tim thay thiet bi '{target}'. Go 'device' de xem danh sach.{COLOR_RESET}")
+
+    def do_touch(self, args):
+        if not self.check_adb_device():
+            print(f"{COLOR_RED}[-] ADB chua ket noi{COLOR_RESET}")
+            return
+        mode = args[0].strip().lower() if args else "on"
+        if mode in ("on", "1", "true"):
+            ok = self.set_show_touches(True)
+            print(f"{COLOR_GREEN}[+] Da bat hien con tro cham (show_touches=1){COLOR_RESET}" if ok else f"{COLOR_RED}[-] Khong bat duoc show_touches{COLOR_RESET}")
+        elif mode in ("off", "0", "false"):
+            ok = self.set_show_touches(False)
+            print(f"{COLOR_YELLOW}[+] Da tat hien con tro cham (show_touches=0){COLOR_RESET}" if ok else f"{COLOR_RED}[-] Khong tat duoc show_touches{COLOR_RESET}")
+        else:
+            print(f"{COLOR_RED}[!] Cu phap: touch [on|off]{COLOR_RESET}")
 
     def do_clear(self, args):
         self.clear_screen()
